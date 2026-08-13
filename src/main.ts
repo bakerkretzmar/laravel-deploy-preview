@@ -24,6 +24,7 @@ export async function run() {
 
     const forgeToken = core.getInput('forge-token', { required: true });
     const githubToken = core.getInput('github-token', { required: true });
+    const organization = core.getInput('organization', { required: false });
 
     const beforeDeploy = core.getInput('before-deploy', { required: false });
     const afterDeploy = core.getInput('after-deploy', { required: false });
@@ -44,7 +45,6 @@ export async function run() {
     const noCertificate = core.getBooleanInput('no-certificate', { required: false });
 
     const webhooks = core.getMultilineInput('deployment-webhooks', { required: false });
-    const failureEmails = core.getMultilineInput('deployment-failure-emails', { required: false });
 
     const addWorker = core.getBooleanInput('add-worker', { required: false });
     const workerConnection = core.getInput('worker-connection', { required: false });
@@ -122,6 +122,10 @@ export async function run() {
     Forge.token(forgeToken);
     Forge.debug(core.isDebug() ? 2 : 0);
 
+    if (organization) {
+      Forge.organization(organization);
+    }
+
     if (pr.action === 'opened' || pr.action === 'reopened') {
       const preview = await createPreview({
         branch: pr.pull_request.head.ref,
@@ -133,7 +137,6 @@ export async function run() {
         certificate,
         webhooks,
         worker,
-        failureEmails,
         aliases,
         isolated,
         username,

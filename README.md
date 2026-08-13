@@ -29,7 +29,31 @@ Before adding this action to your workflows, make sure you have:
 
 - A Laravel Forge [app server](https://forge.laravel.com/docs/1.0/servers/types.html#app-servers).
 - A [wildcard subdomain DNS record](https://en.wikipedia.org/wiki/Wildcard_DNS_record) pointing to your Forge server.
-- A Forge [API token](https://forge.laravel.com/docs/1.0/accounts/api.html#create-api-token).
+- A Forge [API token](https://forge.laravel.com/docs/accounts/api.html) with the scopes listed below.
+
+### Forge API token scopes
+
+This action uses the Forge API v2, whose tokens are scoped (v1 tokens granted full account access and were retired on August 31). When creating your token, grant these scopes:
+
+| Scope | Used for |
+| --- | --- |
+| `server:view` | Reading servers, sites, and deployments |
+| `site:create` | Creating preview sites |
+| `site:delete` | Removing preview sites |
+| `site:meta` | Reading site certificates |
+| `site:manage-deploys` | Deploy script, push-to-deploy, deployments |
+| `site:manage-environment` | Updating the `.env` file |
+| `site:manage-ssl` | Requesting and installing certificates |
+| `site:manage-commands` | Running site commands |
+| `site:manage-notifications` | Deployment webhooks |
+| `server:create-databases` | Creating preview databases |
+| `server:delete-databases` | Removing preview databases |
+| `server:create-schedulers` | Installing the scheduler |
+| `server:delete-schedulers` | Removing the scheduler |
+| `server:create-daemons` | Installing queue workers (`add-worker`) |
+| `server:delete-daemons` | Removing queue workers |
+
+If the token is missing a scope, the action fails with a 403 and a message pointing back to this list.
 
 ## :warning: Security
 
@@ -248,9 +272,9 @@ Example:
       https://webhooks.example.com/2
 ```
 
-#### `deployment-failure-emails`
+#### `organization`
 
-The `deployment-failure-emails` input parameter allows you to define up to 3 custom email addresses that Forge will notify of all deployment failures. To notify multiple email addresses, enter them on separate lines.
+The `organization` input parameter accepts your Forge organization slug. Forge API v2 scopes every request to an organization. This input is optional: if your API token has access to exactly one organization, the action detects it automatically. If the token can see more than one, the action fails and lists the available slugs so you can pick one.
 
 Example:
 
@@ -258,9 +282,9 @@ Example:
 - uses: bakerkretzmar/laravel-deploy-preview@v2
   with:
     forge-token: ${{ secrets.FORGE_TOKEN }}
+    organization: acme-inc
     servers: |
       qa-1.acme.dev 60041
-    deployment-failure-email: failure@example.com
 ```
 
 #### `add-worker`

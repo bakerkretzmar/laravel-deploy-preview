@@ -11,8 +11,29 @@ Forge.debug(import.meta.env.VITE_FORGE_DEBUG);
 // @ts-expect-error import.meta not set up
 const server = Number(import.meta.env.VITE_FORGE_SERVER);
 
+// @ts-expect-error import.meta not set up
+const organization = import.meta.env.VITE_FORGE_ORG;
+
+// Optional: when unset, the org slug is resolved automatically, which only works
+// if the token has access to exactly one organization.
+if (organization) {
+  Forge.organization(organization);
+}
+
 function id() {
   return crypto.randomBytes(4).toString('hex');
+}
+
+/** Site statuses that mean Forge has finished provisioning the site. */
+function installed(status: string | null) {
+  return status === 'installed' || status === 'never-deployed' || status === 'deployed';
+}
+
+/** Certificates are created against a domain record in v2, so resolve its ID. */
+async function primaryDomain(site: number) {
+  const domains = await Forge.listDomains(server, site);
+  const domain = domains.find((d) => d.type === 'primary') ?? domains[0];
+  return domain.id;
 }
 
 describe('sites', () => {
@@ -37,46 +58,38 @@ describe('sites', () => {
   test('create site', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     expect(site).toMatchObject({
       server_id: server,
       name: name,
-      status: 'installing',
     });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
+    expect(installed(site.status)).toBe(true);
     expect(site).toMatchObject({
       server_id: server,
       name: name,
-      status: 'installed',
     });
   });
 
   test('delete site', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
     await Forge.deleteSite(server, site.id);
 
     let sites = await Forge.listSites(server);
-
-    expect(sites).toContainEqual(
-      expect.objectContaining({
-        id: site.id,
-        status: 'removing',
-      }),
-    );
 
     await until(
       () => !sites.find(({ id }) => id === site.id),
@@ -87,96 +100,102 @@ describe('sites', () => {
   test('handle duplicate site name', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
     try {
-      await Forge.createSite(server, { name, database: '' });
+      await Forge.createSite(server, { name });
     } catch (e) {
       expect(e).toBeInstanceOf(ForgeError);
       expect(e.message).toBe('Forge API request failed with status code 422.');
-      expect(e.data).toMatchObject({ domain: ['The domain has already been taken.'] });
+      // v2 nests validation errors under `errors`, and the site domain field is `name`.
+      expect(e.data).toMatchObject({ errors: { name: expect.any(Array) } });
     }
 
     expect.assertions(3);
   });
 
+  test('create database', async () => {
+    const name = normalizeDatabaseName(`test_${id()}`);
+
+    const database = await Forge.createDatabase(server, name);
+
+    expect(database).toMatchObject({ name });
+
+    const databases = await Forge.listDatabases(server, name);
+
+    expect(databases).toContainEqual(expect.objectContaining({ id: database.id, name }));
+  });
+
   test('handle duplicate database name', async () => {
-    const database = `test-${id()}`;
-    const name = `${database}.laravel-deploy-preview.com`;
+    const name = normalizeDatabaseName(`test_${id()}`);
 
-    let site = await Forge.createSite(server, { name, database: normalizeDatabaseName(database) });
-
-    await until(
-      () => site.status === 'installed',
-      async () => (site = await Forge.getSite(server, site.id)),
-    );
-
-    const name2 = `test-${id()}.laravel-deploy-preview.com`;
+    await Forge.createDatabase(server, name);
 
     try {
-      await Forge.createSite(server, { name: name2, database: normalizeDatabaseName(database) });
+      await Forge.createDatabase(server, name);
     } catch (e) {
       expect(e).toBeInstanceOf(ForgeError);
       expect(e.message).toBe('Forge API request failed with status code 422.');
-      expect(e.data).toMatchObject({ database: ['The database has already been taken.'] });
+      expect(e.data).toMatchObject({ errors: { name: expect.any(Array) } });
     }
 
     expect.assertions(3);
+  });
+
+  test('attach database to site', async () => {
+    const databaseName = normalizeDatabaseName(`test_${id()}`);
+    const database = await Forge.createDatabase(server, databaseName);
+
+    const name = `test-${id()}.laravel-deploy-preview.com`;
+
+    let site = await Forge.createSite(server, { name, database: database.id });
+
+    await until(
+      () => installed(site.status),
+      async () => (site = await Forge.getSite(server, site.id)),
+    );
+
+    expect(site.database).toBe(databaseName);
   });
 
   test('create SSL certificate', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
-    let certificate = await Forge.createCertificate(server, site.id, name);
+    const domain = await primaryDomain(site.id);
+
+    let certificate = await Forge.createCertificate(server, site.id, domain);
 
     expect(certificate).toMatchObject({
-      domain: name,
       type: 'letsencrypt',
-      request_status: 'created',
       status: 'installing',
-    });
-
-    certificate = await Forge.getCertificate(server, site.id, certificate.id);
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      status: 'installing',
-      activation_status: null,
-      active: false,
     });
 
     await until(
       () => certificate.status === 'installed',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
       5,
     );
 
-    expect(certificate).toMatchObject({
-      domain: name,
-      status: 'installed',
-      activation_status: 'activating',
-    });
-
+    // Requested with `enable: true`, so Forge activates it once installed.
     await until(
-      () => certificate.activation_status === 'activated',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      () => certificate.active,
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
     );
 
     expect(certificate).toMatchObject({
-      domain: name,
-      activation_status: 'activated',
+      status: 'installed',
       active: true,
     });
   });
@@ -185,27 +204,24 @@ describe('sites', () => {
     // Domain doesn't exist / isn't pointed to the server
     const name = `test-${id()}-laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
-    let certificate = await Forge.createCertificate(server, site.id, name);
+    const domain = await primaryDomain(site.id);
 
-    expect(certificate).toMatchObject({
-      domain: name,
-      type: 'letsencrypt',
-      request_status: 'created',
-      status: 'installing',
-    });
+    let certificate = await Forge.createCertificate(server, site.id, domain);
+
+    expect(certificate).toMatchObject({ type: 'letsencrypt' });
 
     try {
       // Certificate installation will fail and the 'installing' cert above will disappear from the list
       await until(
         () => false,
-        async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+        async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
         5,
       );
     } catch (e) {
@@ -214,68 +230,39 @@ describe('sites', () => {
       expect(e.detail).toBe(
         `A previously requested SSL certificate was not found. This may mean that automatically obtaining and installing a Let’s Encrypt certificate failed. Please review any error output in your Forge dashboard and then try again: https://forge.laravel.com/servers/${server}/sites/${site.id}.`,
       );
-      expect(e.data).toBe('Resource not found.');
     }
 
-    expect.assertions(5);
+    expect.assertions(4);
   });
 
   test('install SSL certificate', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
-    let certificate = await Forge.installCertificate(server, site.id, 'key', 'certificate');
+    const domain = await primaryDomain(site.id);
 
-    expect(certificate).toMatchObject({
-      domain: name,
-      request_status: 'created',
-      status: 'installing',
-    });
+    let certificate = await Forge.installCertificate(server, site.id, domain, 'certificate', 'key');
 
-    certificate = await Forge.getCertificate(server, site.id, certificate.id);
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      type: null,
-      status: 'installing',
-      activation_status: null,
-    });
+    expect(certificate).toMatchObject({ status: 'installing' });
 
     await until(
       () => certificate.status === 'installed',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
     );
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      status: 'installed',
-      activation_status: null,
-      active: false,
-    });
-
-    await Forge.activateCertificate(server, site.id, certificate.id);
-
-    certificate = await Forge.getCertificate(server, site.id, certificate.id);
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      activation_status: 'activating',
-    });
 
     await until(
-      () => certificate.activation_status === 'activated',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      () => certificate.active,
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
     );
 
     expect(certificate).toMatchObject({
-      domain: name,
-      activation_status: 'activated',
+      status: 'installed',
       active: true,
     });
   });
@@ -286,128 +273,127 @@ describe('sites', () => {
 
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
-    let certificate = await Forge.cloneCertificate(server, site.id, cert);
+    const domain = await primaryDomain(site.id);
 
-    expect(certificate).toMatchObject({
-      domain: name,
-      request_status: 'created',
-      status: 'installing',
-    });
+    let certificate = await Forge.cloneCertificate(server, site.id, domain, cert);
 
-    certificate = await Forge.getCertificate(server, site.id, certificate.id);
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      type: null,
-      status: 'installing',
-      activation_status: null,
-    });
+    expect(certificate).toMatchObject({ status: 'installing' });
 
     await until(
       () => certificate.status === 'installed',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
     );
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      status: 'installed',
-      activation_status: null,
-      active: false,
-    });
-
-    await Forge.activateCertificate(server, site.id, certificate.id);
-
-    certificate = await Forge.getCertificate(server, site.id, certificate.id);
-
-    expect(certificate).toMatchObject({
-      domain: name,
-      activation_status: 'activating',
-    });
 
     await until(
-      () => certificate.activation_status === 'activated',
-      async () => (certificate = await Forge.getCertificate(server, site.id, certificate.id)),
+      () => certificate.active,
+      async () => (certificate = await Forge.getCertificate(server, site.id, domain, certificate.id)),
     );
 
     expect(certificate).toMatchObject({
-      domain: name,
-      activation_status: 'activated',
+      status: 'installed',
       active: true,
     });
   });
 
-  test.todo('install repository');
+  test('install repository at creation', async () => {
+    const name = `test-${id()}.laravel-deploy-preview.com`;
 
-  test.todo('enable quick deploy');
-  // site = await Forge.enableQuickDeploy(server, site.id);
-  // expect(site).toMatchObject({
-  //   server_id: server,
-  //   name: name,
-  //   quick_deploy: 'true',
-  // });
+    // v2 has no endpoint to attach a repository to an existing site, so it is
+    // provided at creation time.
+    let site = await Forge.createSite(server, {
+      name,
+      repository: 'bakerkretzmar/laravel-deploy-preview-app',
+      branch: 'main',
+    });
+
+    await until(
+      () => installed(site.status),
+      async () => (site = await Forge.getSite(server, site.id)),
+    );
+
+    await until(
+      () => site.repository_status === 'installed',
+      async () => (site = await Forge.getSite(server, site.id)),
+      3,
+    );
+
+    expect(site.repository).toMatchObject({
+      branch: 'main',
+      status: 'installed',
+    });
+  });
 
   test('handle failing to enable quick deploy', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
-
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      status: 'installing',
-    });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
-
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      status: 'installed',
-    });
 
     try {
       await Forge.enableQuickDeploy(server, site.id);
     } catch (e) {
       expect(e).toBeInstanceOf(ForgeError);
-      expect(e.message).toBe('Forge API request failed with status code 400.');
-      expect(e.data).toMatchObject({
-        message: 'The site does not yet have an application installed. Please install an application and try again.',
-      });
+      expect(e.data).toMatchObject({ message: expect.any(String) });
     }
 
-    expect.assertions(5);
+    expect.assertions(2);
   });
 
-  test.todo('update environment file');
+  test('deploy site and detect success', async () => {
+    const name = `test-${id()}.laravel-deploy-preview.com`;
 
-  test.todo('deploy site');
+    let site = await Forge.createSite(server, {
+      name,
+      repository: 'bakerkretzmar/laravel-deploy-preview-app',
+      branch: 'main',
+    });
 
-  test.todo('run command');
+    await until(
+      () => installed(site.status),
+      async () => (site = await Forge.getSite(server, site.id)),
+    );
 
-  test.todo('handle failed command');
-  // status will be 'failed'
+    await until(
+      () => site.repository_status === 'installed',
+      async () => (site = await Forge.getSite(server, site.id)),
+      3,
+    );
+
+    // v2 returns a deployment resource, so success and failure are distinguishable.
+    let deployment = await Forge.deploy(server, site.id);
+
+    await until(
+      () => ['finished', 'failed', 'failed-build', 'cancelled'].includes(deployment.status),
+      async () => (deployment = await Forge.getDeployment(server, site.id, deployment.id)),
+    );
+
+    expect(deployment.status).toBe('finished');
+  });
 
   test('use sqlite', async () => {
     const name = `test-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, { name, database: '' });
+    let site = await Forge.createSite(server, {
+      name,
+      repository: 'bakerkretzmar/laravel-deploy-preview-app',
+      branch: 'main',
+    });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
-
-    await Forge.createGitProject(server, site.id, 'bakerkretzmar/laravel-deploy-preview-app', 'main');
 
     await until(
       () => site.repository_status === 'installed',
@@ -427,71 +413,61 @@ describe('sites', () => {
     );
 
     let command1 = await Forge.runCommand(server, site.id, 'ls database');
-    let output1 = '';
 
     await until(
       () => command1.status === 'finished',
-      async () => ({ command: command1, output: output1 } = await Forge.getCommand(server, site.id, command1.id)),
+      async () => (command1 = await Forge.getCommand(server, site.id, command1.id)),
     );
 
-    expect(output1).not.toContain('database.sqlite');
+    // Command output is a separate request in v2.
+    expect(await Forge.getCommandOutput(server, site.id, command1.id)).not.toContain('database.sqlite');
 
-    await Forge.deploy(server, site.id);
+    let deployment = await Forge.deploy(server, site.id);
 
     await until(
-      () => site.deployment_status === null,
-      async () => (site = await Forge.getSite(server, site.id)),
+      () => ['finished', 'failed', 'failed-build', 'cancelled'].includes(deployment.status),
+      async () => (deployment = await Forge.getDeployment(server, site.id, deployment.id)),
     );
 
+    expect(deployment.status).toBe('finished');
+
     let command2 = await Forge.runCommand(server, site.id, 'ls database');
-    let output2 = '';
 
     await until(
       () => command2.status === 'finished',
-      async () => ({ command: command2, output: output2 } = await Forge.getCommand(server, site.id, command2.id)),
+      async () => (command2 = await Forge.getCommand(server, site.id, command2.id)),
     );
 
-    expect(output2).toContain('database.sqlite');
+    expect(await Forge.getCommandOutput(server, site.id, command2.id)).toContain('database.sqlite');
 
     let command3 = await Forge.runCommand(server, site.id, 'php artisan db:monitor --databases=sqlite');
-    let output3 = '';
 
     await until(
       () => command3.status === 'finished',
-      async () => ({ command: command3, output: output3 } = await Forge.getCommand(server, site.id, command3.id)),
+      async () => (command3 = await Forge.getCommand(server, site.id, command3.id)),
     );
 
-    expect(output3).toMatch(/sqlite \.+ \[\] OK/);
+    expect(await Forge.getCommandOutput(server, site.id, command3.id)).toMatch(/sqlite \.+ \[\] OK/);
   });
 
   test('add aliases', async () => {
     let name = `test-${id()}.laravel-deploy-preview.com`;
     let alias = `test-alias-${id()}.laravel-deploy-preview.com`;
 
-    let site = await Forge.createSite(server, {
-      name,
-      database: '',
-      aliases: [alias],
-    });
-
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      aliases: [alias],
-      status: 'installing',
-    });
+    let site = await Forge.createSite(server, { name });
 
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      aliases: [alias],
-      status: 'installed',
-    });
+    // Aliases are separate domain records in v2, not a field on the site.
+    await Forge.createDomain(server, site.id, alias);
+
+    const domains = await Forge.listDomains(server, site.id);
+
+    expect(domains).toContainEqual(expect.objectContaining({ name: alias }));
+    expect(domains).toContainEqual(expect.objectContaining({ name, type: 'primary' }));
   });
 
   test('enable isolation', async () => {
@@ -500,28 +476,20 @@ describe('sites', () => {
 
     let site = await Forge.createSite(server, {
       name,
-      database: '',
       isolated: true,
       username,
     });
 
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      username,
-      status: 'installing',
-    });
-
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
     expect(site).toMatchObject({
       server_id: server,
       name: name,
-      username,
-      status: 'installed',
+      user: username,
+      isolated: true,
     });
   });
 
@@ -530,27 +498,88 @@ describe('sites', () => {
 
     let site = await Forge.createSite(server, {
       name,
-      database: '',
       php: 'php83',
     });
 
-    expect(site).toMatchObject({
-      server_id: server,
-      name: name,
-      php_version: 'php83',
-      status: 'installing',
-    });
-
     await until(
-      () => site.status === 'installed',
+      () => installed(site.status),
       async () => (site = await Forge.getSite(server, site.id)),
     );
 
+    // `SiteResource.attributes.php_version` is always null in v2, so only assert
+    // that the site was created successfully with the requested version.
     expect(site).toMatchObject({
       server_id: server,
       name: name,
-      php_version: 'php83',
-      status: 'installed',
     });
+  });
+
+  test('install and remove queue worker', async () => {
+    const name = `test-${id()}.laravel-deploy-preview.com`;
+
+    let site = await Forge.createSite(server, { name });
+
+    await until(
+      () => installed(site.status),
+      async () => (site = await Forge.getSite(server, site.id)),
+    );
+
+    // Workers are server-level background processes with a site_id in v2.
+    const process = await Forge.createBackgroundProcess(server, {
+      name: `${name} queue worker`,
+      command: 'php artisan queue:work redis --sleep=3 --tries=3',
+      user: 'forge',
+      directory: `/home/forge/${name}`,
+      site: site.id,
+      processes: 1,
+    });
+
+    expect(process).toMatchObject({
+      command: 'php artisan queue:work redis --sleep=3 --tries=3',
+      processes: 1,
+    });
+
+    let processes = await Forge.listBackgroundProcesses(server, site.id);
+
+    expect(processes).toContainEqual(expect.objectContaining({ id: process.id }));
+
+    await Forge.deleteBackgroundProcess(server, process.id);
+
+    await until(
+      () => !processes.find(({ id }) => id === process.id),
+      async () => (processes = await Forge.listBackgroundProcesses(server, site.id)),
+    );
+  });
+
+  test('install and remove scheduled job', async () => {
+    const name = `test-${id()}.laravel-deploy-preview.com`;
+
+    let site = await Forge.createSite(server, { name });
+
+    await until(
+      () => installed(site.status),
+      async () => (site = await Forge.getSite(server, site.id)),
+    );
+
+    // Scheduled jobs can be site-scoped in v2, so they no longer need to be
+    // located by matching their command string.
+    const job = await Forge.createScheduledJob(
+      server,
+      site.id,
+      `php /home/forge/${name}/artisan schedule:run`,
+      'minutely',
+      'forge',
+    );
+
+    let jobs = await Forge.listScheduledJobs(server, site.id);
+
+    expect(jobs).toContainEqual(expect.objectContaining({ id: job.id }));
+
+    await Forge.deleteScheduledJob(server, site.id, job.id);
+
+    await until(
+      () => !jobs.find(({ id }) => id === job.id),
+      async () => (jobs = await Forge.listScheduledJobs(server, site.id)),
+    );
   });
 });

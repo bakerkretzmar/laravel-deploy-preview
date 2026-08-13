@@ -3,8 +3,11 @@ description: Deploy PR preview sites for Laravel apps.
 author: Jacob Baker-Kretzmar
 inputs:
   forge-token:
-    description: Laravel Forge API token.
+    description: 'Laravel Forge API token. Note: Forge API v2 tokens are scoped, so the token must have all of the scopes listed in the README.'
     required: true
+  organization:
+    description: Laravel Forge organization slug. Optional, and auto-detected when the token has access to exactly one organization.
+    required: false
   github-token:
     description: GitHub token to create an authenticated Octokit client.
     required: false
@@ -49,9 +52,6 @@ inputs:
     default: false
   deployment-webhooks:
     description: URLs to send webhooks to after Forge deployments. Enter multiple URLs on separate lines.
-    required: false
-  deployment-failure-emails:
-    description: Email addresses to notify if the Forge deployment fails. Enter multiple emails on separate lines.
     required: false
   add-worker:
     description: Whether to install a queue worker for the preview site.

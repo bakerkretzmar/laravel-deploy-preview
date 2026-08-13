@@ -39042,6 +39042,15 @@ function updateDotEnvString(env, variables) {
 ;// CONCATENATED MODULE: ./src/forge.ts
 
 
+/** Deployment states that mean the deployment is over and will not progress further. */
+const TERMINAL_DEPLOYMENT_STATUSES = [
+    'finished',
+    'failed',
+    'failed-build',
+    'cancelled',
+];
+/** Deployment states that mean the deployment did not succeed. */
+const FAILED_DEPLOYMENT_STATUSES = ['failed', 'failed-build', 'cancelled'];
 class ForgeError extends Error {
     axiosError;
     data;
@@ -39054,143 +39063,214 @@ class ForgeError extends Error {
         this.detail = detail;
     }
 }
+/** Flatten a JSON:API resource object into `{ id, ...attributes }`. */
+function flatten(resource) {
+    return { ...resource.attributes, id: Number(resource.id) };
+}
+/** Flatten a site, lifting `server_id` out of relationships and `repository.status` up a level. */
+function flattenSite(resource) {
+    const server = resource.relationships?.server?.data;
+    return {
+        ...flatten(resource),
+        server_id: Number(server && !Array.isArray(server) ? server.id : 0),
+        repository_status: resource.attributes.repository?.status ?? null,
+    };
+}
 class Forge {
     static #token;
     static #debug = 0;
     static #client;
+    static #organization;
+    /**
+     * Set the organization slug explicitly. When this is not called, the slug is
+     * resolved once from `GET /orgs` the first time it is needed.
+     */
+    static organization(organization) {
+        this.#organization = organization;
+    }
+    /**
+     * Resolve the organization slug, either from the explicitly configured value or
+     * by looking it up. Lookup only succeeds when the token can see exactly one
+     * organization, since otherwise the correct one is ambiguous.
+     */
+    static async resolveOrganization() {
+        if (this.#organization) {
+            return this.#organization;
+        }
+        const organizations = await this.paginate('orgs');
+        if (organizations.length === 0) {
+            throw new Error('No Forge organizations found for this API token. Ensure the token is valid and has access to at least one organization.');
+        }
+        if (organizations.length > 1) {
+            const slugs = organizations.map((organization) => organization.attributes.slug).join(', ');
+            throw new Error(`Multiple Forge organizations found. Set the \`organization\` input to one of: ${slugs}.`);
+        }
+        this.#organization = organizations[0].attributes.slug;
+        return this.#organization;
+    }
+    /** Build an org-scoped path, resolving the organization slug on first use. */
+    static async org(path) {
+        return `orgs/${await this.resolveOrganization()}/${path}`;
+    }
+    // Servers
     static async listServers() {
-        return (await this.get('servers')).data.servers;
+        return (await this.paginate(await this.org('servers'))).map(flatten);
     }
     static async getServer(server) {
-        return (await this.get(`servers/${server}`)).data.server;
+        return flatten((await this.get(await this.org(`servers/${server}`))).data.data);
     }
-    static async listSites(server) {
-        return (await this.get(`servers/${server}/sites`)).data.sites;
+    // Sites
+    static async listSites(server, name) {
+        const sites = await this.paginate(await this.org(`servers/${server}/sites`), name ? { 'filter[name]': name } : {});
+        return sites.map(flattenSite);
     }
-    static async createSite(server, { name, database, aliases, isolated = false, username, php, }) {
-        return (await this.post(`servers/${server}/sites`, {
-            domain: name,
-            project_type: 'php',
-            aliases,
-            directory: '/public',
-            isolated,
-            username: username || undefined,
-            database,
+    /**
+     * In v2 a repository is attached at creation time; there is no endpoint to
+     * install one onto an existing site. Aliases are also no longer accepted here —
+     * they are separate domain records created after the site exists.
+     */
+    static async createSite(server, { name, database, isolated = false, username, php, repository, branch, type = 'laravel', }) {
+        const site = (await this.post(await this.org(`servers/${server}/sites`), {
+            type,
+            name,
+            domain_mode: 'custom',
+            web_directory: '/public',
+            is_isolated: isolated,
+            isolated_user: username || undefined,
+            database_id: database ?? undefined,
             php_version: php || undefined,
-        })).data.site;
+            source_control_provider: repository ? 'github' : undefined,
+            repository: repository || undefined,
+            branch: branch || undefined,
+            install_composer_dependencies: repository ? true : undefined,
+        })).data.data;
+        return flattenSite(site);
     }
+    /** Note the org-scoped path: v2 has no `GET /servers/{server}/sites/{site}`. */
     static async getSite(server, site) {
-        return (await this.get(`servers/${server}/sites/${site}`)).data.site;
+        return flattenSite((await this.get(await this.org(`sites/${site}`))).data.data);
     }
     static async deleteSite(server, site) {
-        await this.delete(`servers/${server}/sites/${site}`);
+        await this.delete(await this.org(`servers/${server}/sites/${site}`));
     }
-    static async listDatabases(server) {
-        return (await this.get(`servers/${server}/databases`)).data.databases;
+    // Domains (aliases and certificate ownership)
+    static async listDomains(server, site) {
+        return (await this.paginate(await this.org(`servers/${server}/sites/${site}/domains`))).map(flatten);
+    }
+    /** Aliases are separate domain records in v2 rather than a field on the site. */
+    static async createDomain(server, site, name) {
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/domains`), { name, allow_wildcard_subdomains: false, www_redirect_type: 'none' })).data.data);
+    }
+    // Databases
+    static async listDatabases(server, name) {
+        return (await this.paginate(await this.org(`servers/${server}/database/schemas`), name ? { 'filter[name]': name } : {})).map(flatten);
+    }
+    /** Site creation needs a `database_id`, so the database must exist first. */
+    static async createDatabase(server, name) {
+        return flatten((await this.post(await this.org(`servers/${server}/database/schemas`), {
+            name,
+        })).data.data);
     }
     static async deleteDatabase(server, database) {
-        await this.delete(`servers/${server}/databases/${database}`);
+        await this.delete(await this.org(`servers/${server}/database/schemas/${database}`));
     }
-    static async createGitProject(server, site, repository, branch) {
-        return (await this.post(`servers/${server}/sites/${site}/git`, {
-            provider: 'github',
-            composer: true,
-            repository,
-            branch,
-        })).data.site;
-    }
-    // TODO not positive this returns a SitePayload
+    // Deployments
     static async enableQuickDeploy(server, site) {
-        return (await this.post(`servers/${server}/sites/${site}/deployment`)).data.site;
+        await this.post(await this.org(`servers/${server}/sites/${site}/deployments/push-to-deploy`));
     }
     static async getDeployScript(server, site) {
-        return (await this.get(`servers/${server}/sites/${site}/deployment/script`)).data;
+        return (await this.get(await this.org(`servers/${server}/sites/${site}/deployments/script`))).data.data.attributes.content;
     }
     static async updateDeployScript(server, site, content) {
-        await this.put(`servers/${server}/sites/${site}/deployment/script`, { content });
+        await this.put(await this.org(`servers/${server}/sites/${site}/deployments/script`), { content });
     }
-    static async getEnvironmentFile(server, site) {
-        return (await this.get(`servers/${server}/sites/${site}/env`)).data;
-    }
-    // TODO not positive this returns a SitePayload
-    static async updateEnvironmentFile(server, site, content) {
-        return (await this.put(`servers/${server}/sites/${site}/env`, { content })).data.site;
-    }
-    static async createScheduledJob(server, command, frequency = 'minutely', user = 'forge') {
-        return (await this.post(`servers/${server}/jobs`, {
-            command,
-            frequency,
-            user,
-        })).data.job;
-    }
-    static async listScheduledJobs(server) {
-        return (await this.get(`servers/${server}/jobs`)).data.jobs;
-    }
-    static async deleteScheduledJob(server, job) {
-        await this.delete(`servers/${server}/jobs/${job}`);
-    }
-    static async createWorker(server, site, connection, queue) {
-        return (await this.post(`servers/${server}/sites/${site}/workers`, {
-            connection,
-            sleep: 3,
-            processes: 1,
-            stopwaitsecs: 15,
-            daemon: true,
-            force: false,
-            php_version: 'php',
-            queue: queue || undefined,
-        })).data.worker;
-    }
-    static async listWorkers(server, site) {
-        return (await this.get(`servers/${server}/sites/${site}/workers`)).data.workers;
-    }
-    static async deleteWorkers(server, site, worker) {
-        await this.delete(`servers/${server}/sites/${site}/workers/${worker}`);
-    }
+    /** Returns the created deployment so its status can be polled to completion. */
     static async deploy(server, site) {
-        return (await this.post(`servers/${server}/sites/${site}/deployment/deploy`)).data.site;
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/deployments`))).data.data);
     }
+    static async getDeployment(server, site, deployment) {
+        return flatten((await this.get(await this.org(`servers/${server}/sites/${site}/deployments/${deployment}`))).data.data);
+    }
+    static async getDeploymentLog(server, site, deployment) {
+        return (await this.get(await this.org(`servers/${server}/sites/${site}/deployments/${deployment}/log`))).data.data.attributes.output;
+    }
+    // Environment
+    static async getEnvironmentFile(server, site) {
+        return (await this.get(await this.org(`servers/${server}/sites/${site}/environment`))).data.data.attributes.content;
+    }
+    /** The request field is `environment` in v2, not `content`. Returns 202 with no body. */
+    static async updateEnvironmentFile(server, site, content) {
+        await this.put(await this.org(`servers/${server}/sites/${site}/environment`), { environment: content });
+    }
+    // Scheduled jobs
+    /** Site-scoped in v2, so jobs no longer need to be matched by command string. */
+    static async createScheduledJob(server, site, command, frequency = 'minutely', user = 'forge') {
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/scheduled-jobs`), { command, frequency, user })).data.data);
+    }
+    static async listScheduledJobs(server, site) {
+        return (await this.paginate(await this.org(`servers/${server}/sites/${site}/scheduled-jobs`))).map(flatten);
+    }
+    static async deleteScheduledJob(server, site, job) {
+        await this.delete(await this.org(`servers/${server}/sites/${site}/scheduled-jobs/${job}`));
+    }
+    // Background processes (queue workers)
+    /**
+     * v2 replaced site workers with server-level background processes, which take a
+     * literal shell command instead of a connection/queue pair.
+     */
+    static async createBackgroundProcess(server, { name, command, user, directory, site, processes = 1, stopwaitsecs = 15, }) {
+        return flatten((await this.post(await this.org(`servers/${server}/background-processes`), {
+            name,
+            command,
+            user,
+            directory: directory || undefined,
+            site_id: site ?? undefined,
+            processes,
+            stopwaitsecs,
+        })).data.data);
+    }
+    static async listBackgroundProcesses(server, site) {
+        return (await this.paginate(await this.org(`servers/${server}/background-processes`), site ? { 'filter[site_id]': String(site) } : {})).map(flatten);
+    }
+    static async deleteBackgroundProcess(server, process) {
+        await this.delete(await this.org(`servers/${server}/background-processes/${process}`));
+    }
+    // Certificates
+    /** Certificates hang off a domain record in v2, so `domain` is a domain record ID. */
     static async createCertificate(server, site, domain) {
-        return (await this.post(`servers/${server}/sites/${site}/certificates/letsencrypt`, {
-            domains: [domain],
-        })).data.certificate;
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/domains/${domain}/certificates`), { type: 'letsencrypt', enable: true })).data.data);
     }
-    static async installCertificate(server, site, certificate, key) {
-        return (await this.post(`servers/${server}/sites/${site}/certificates`, {
-            type: 'existing',
-            certificate,
-            key,
-        })).data.certificate;
+    static async installCertificate(server, site, domain, certificate, key) {
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/domains/${domain}/certificates`), { type: 'existing', enable: true, existing: { certificate, key } })).data.data);
     }
-    static async cloneCertificate(server, site, certificate) {
-        return (await this.post(`servers/${server}/sites/${site}/certificates`, {
-            type: 'clone',
-            certificate_id: certificate,
-        })).data.certificate;
+    static async cloneCertificate(server, site, domain, certificate) {
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/domains/${domain}/certificates`), { type: 'clone', enable: true, clone: { certificate_id: certificate } })).data.data);
     }
+    /** Site-level certificate list, which is not paginated in v2. */
     static async listCertificates(server, site) {
-        return (await this.get(`servers/${server}/sites/${site}/certificates`)).data
-            .certificates;
+        return (await this.get(await this.org(`servers/${server}/sites/${site}/certificates`))).data.data.map(flatten);
     }
-    static async getCertificate(server, site, certificate) {
-        return (await this.get(`servers/${server}/sites/${site}/certificates/${certificate}`)).data.certificate;
+    static async getCertificate(server, site, domain, certificate) {
+        return flatten((await this.get(await this.org(`servers/${server}/sites/${site}/domains/${domain}/certificates/${certificate}`))).data.data);
     }
-    static async activateCertificate(server, site, certificate) {
-        await this.post(`servers/${server}/sites/${site}/certificates/${certificate}/activate`);
+    /** Activation is an action in v2: `POST .../certificates/{id}/actions` with `enable`. */
+    static async activateCertificate(server, site, domain, certificate) {
+        await this.post(await this.org(`servers/${server}/sites/${site}/domains/${domain}/certificates/${certificate}/actions`), { action: 'enable' });
     }
+    // Commands
     static async runCommand(server, site, command) {
-        return (await this.post(`servers/${server}/sites/${site}/commands`, { command })).data
-            .command;
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/commands`), { command })).data.data);
     }
     static async getCommand(server, site, command) {
-        return (await this.get(`servers/${server}/sites/${site}/commands/${command}`)).data;
+        return flatten((await this.get(await this.org(`servers/${server}/sites/${site}/commands/${command}`))).data.data);
     }
+    /** Command output is a separate request in v2. */
+    static async getCommandOutput(server, site, command) {
+        return (await this.get(await this.org(`servers/${server}/sites/${site}/commands/${command}/output`))).data.data.attributes.output;
+    }
+    // Webhooks
     static async createWebhook(server, site, url) {
-        return (await this.post(`servers/${server}/sites/${site}/webhooks`, { url })).data
-            .webhook;
-    }
-    static async setDeploymentFailureEmails(server, site, emails) {
-        await this.post(`servers/${server}/sites/${site}/deployment-failure-emails`, { emails });
+        return flatten((await this.post(await this.org(`servers/${server}/sites/${site}/webhooks`), { url })).data.data);
     }
     static token(token) {
         this.#token = token;
@@ -39201,10 +39281,12 @@ class Forge {
     static client() {
         if (this.#client === undefined) {
             this.#client = lib_axios.create({
-                baseURL: 'https://forge.laravel.com/api/v1/',
+                baseURL: 'https://forge.laravel.com/api/',
                 headers: {
                     'User-Agent': 'bakerkretzmar/laravel-deploy-preview@v2',
                     'Authorization': `Bearer ${this.#token}`,
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
                 },
             });
             this.#client.interceptors.request.use((config) => {
@@ -39226,17 +39308,25 @@ class Forge {
                 return response;
             }, async (error) => {
                 if (error.response?.status === 429) {
+                    // v2 documents a 60 request/minute limit and returns the reset time,
+                    // so wait for it rather than guessing.
+                    const reset = Number(error.response.headers?.['x-ratelimit-reset']);
+                    const wait = Number.isFinite(reset) && reset > 0 ? Math.min(reset, 60) : 1;
                     if (this.#debug > 0) {
-                        console.warn('Rate-limited by Forge API, retrying in one second...');
+                        console.warn(`Rate-limited by Forge API, retrying in ${wait} second(s)...`);
                     }
-                    await sleep(1);
+                    await sleep(wait);
                     return this.#client.request(error.config);
                 }
                 let detail = undefined;
                 if (error.response?.status === 404 &&
-                    /servers\/\d+\/sites\/\d+\/certificates\/\d+/.test(error.response?.config?.url)) {
+                    /sites\/\d+\/domains\/\d+\/certificates\/\d+/.test(error.response?.config?.url)) {
                     const [, server, site] = error.response.config.url.match(/servers\/(\d+)\/sites\/(\d+)/);
                     detail = `A previously requested SSL certificate was not found. This may mean that automatically obtaining and installing a Let’s Encrypt certificate failed. Please review any error output in your Forge dashboard and then try again: https://forge.laravel.com/servers/${server}/sites/${site}.`;
+                }
+                if (error.response?.status === 403) {
+                    detail =
+                        'The Forge API token was rejected. Forge API v2 tokens are scoped, so ensure the token has all of the scopes this action requires. See the action README for the full list.';
                 }
                 if (this.#debug > 0) {
                     console.log(`< ${error.response?.config.method.toUpperCase()} /${error.response?.config.url} ${error.response?.status} ${error.response?.statusText}`);
@@ -39248,6 +39338,24 @@ class Forge {
             });
         }
         return this.#client;
+    }
+    /**
+     * Follow v2's cursor pagination to completion. Collections default to 30 items
+     * per page, so single-page requests would silently truncate.
+     */
+    static async paginate(path, params = {}) {
+        const results = [];
+        let cursor = undefined;
+        do {
+            const response = await this.get(path, {
+                ...params,
+                'page[size]': '100',
+                ...(cursor ? { 'page[cursor]': cursor } : {}),
+            });
+            results.push(...response.data.data);
+            cursor = response.data.meta?.next_cursor ?? undefined;
+        } while (cursor);
+        return results;
     }
     static get(path, params = {}) {
         return this.client().get(path, { params });
@@ -39270,7 +39378,9 @@ class Site {
     repository_status;
     quick_deploy;
     deployment_status;
+    user;
     certificate_id;
+    domain_id;
     constructor(data) {
         this.id = data.id;
         this.server_id = data.server_id;
@@ -39279,16 +39389,40 @@ class Site {
         this.repository_status = data.repository_status;
         this.quick_deploy = data.quick_deploy;
         this.deployment_status = data.deployment_status;
+        this.user = data.user;
     }
-    static async create(server, { name, database, aliases, isolated = false, username, php, }) {
-        let site = await Forge.createSite(server, { name, database, aliases, isolated, username, php });
-        await until(() => site.status === 'installed', async () => (site = await Forge.getSite(server, site.id)));
-        return new Site(site);
+    /**
+     * Creates the site, including its repository. v2 has no endpoint to attach a
+     * repository afterwards, so the repo details are part of this request and the
+     * repository install is awaited here too.
+     */
+    static async create(server, { name, database, aliases, isolated = false, username, php, repository, branch, }) {
+        let site = await Forge.createSite(server, {
+            name,
+            database,
+            isolated,
+            username,
+            php,
+            repository,
+            branch,
+        });
+        await until(() => {
+            if (site.status === 'failed') {
+                throw new Error(`Forge failed to install the site '${name}'. Check the Forge dashboard for details.`);
+            }
+            return site.status === 'installed' || site.status === 'never-deployed' || site.status === 'deployed';
+        }, async () => (site = await Forge.getSite(server, site.id)));
+        const instance = new Site(site);
+        for (const alias of aliases ?? []) {
+            await Forge.createDomain(server, site.id, alias);
+        }
+        return instance;
     }
-    async installRepository(repository, branch) {
-        await Forge.createGitProject(this.server_id, this.id, repository, branch);
-        // TODO error handling here could throw if this goes back to `null` after 'installing',
-        // because that probably means it failed
+    /**
+     * Waits for the repository attached at creation time to finish installing.
+     * v2 exposes this as `repository.status` on the site resource.
+     */
+    async waitForRepository() {
         await until(() => this.repository_status !== 'installing', async () => this.refetch(), 3);
     }
     async setEnvironmentVariables(variables) {
@@ -39296,67 +39430,121 @@ class Site {
         await Forge.updateEnvironmentFile(this.server_id, this.id, updateDotEnvString(env, variables));
     }
     async installScheduler() {
-        await Forge.createScheduledJob(this.server_id, `php /home/forge/${this.name}/artisan schedule:run`);
+        await Forge.createScheduledJob(this.server_id, this.id, `php /home/${this.user || 'forge'}/${this.name}/artisan schedule:run`, 'minutely', this.user || 'forge');
     }
+    /** Site-scoped in v2, so every job returned belongs to this site already. */
     async uninstallScheduler() {
-        await Promise.all((await Forge.listScheduledJobs(this.server_id))
-            .filter((job) => new RegExp(`/home/forge/${this.name}/artisan`).test(job.command))
-            .map(async (job) => await Forge.deleteScheduledJob(this.server_id, job.id)));
+        const jobs = await Forge.listScheduledJobs(this.server_id, this.id);
+        await Promise.all(jobs.map((job) => Forge.deleteScheduledJob(this.server_id, this.id, job.id)));
     }
+    /**
+     * v2 background processes take a literal command rather than a connection name,
+     * so the `queue:work` invocation is assembled here.
+     */
     async installWorker(connection, queue) {
-        await Forge.createWorker(this.server_id, this.id, connection, queue);
+        const user = this.user || 'forge';
+        const directory = `/home/${user}/${this.name}`;
+        const command = [
+            'php artisan queue:work',
+            connection,
+            queue ? `--queue=${queue}` : '',
+            '--sleep=3',
+            '--tries=3',
+        ]
+            .filter(Boolean)
+            .join(' ');
+        await Forge.createBackgroundProcess(this.server_id, {
+            name: `${this.name} queue worker`,
+            command,
+            user,
+            directory,
+            site: this.id,
+            processes: 1,
+            stopwaitsecs: 15,
+        });
     }
     async uninstallWorkers() {
-        await Promise.all((await Forge.listWorkers(this.server_id, this.id))
-            .map(async (worker) => await Forge.deleteWorkers(this.server_id, this.id, worker.id)));
+        const processes = await Forge.listBackgroundProcesses(this.server_id, this.id);
+        await Promise.all(processes.map((process) => Forge.deleteBackgroundProcess(this.server_id, process.id)));
     }
     async prependToDeployScript(prepend) {
         const script = await Forge.getDeployScript(this.server_id, this.id);
-        await Forge.updateDeployScript(this.server_id, this.id, `${prepend}\n${script}`);
+        await Forge.updateDeployScript(this.server_id, this.id, `${prepend}\n${script ?? ''}`);
     }
     async appendToDeployScript(append) {
         const script = await Forge.getDeployScript(this.server_id, this.id);
-        // TODO does this take time to 'install'? If so what do we wait for?
-        await Forge.updateDeployScript(this.server_id, this.id, `${script}\n${append}`);
+        await Forge.updateDeployScript(this.server_id, this.id, `${script ?? ''}\n${append}`);
+    }
+    /** Certificates are created against a domain record, so resolve and cache its ID. */
+    async domainId() {
+        if (this.domain_id === undefined) {
+            const domains = await Forge.listDomains(this.server_id, this.id);
+            const domain = domains.find((d) => d.type === 'primary') ?? domains.find((d) => d.name === this.name);
+            if (!domain) {
+                throw new Error(`Could not find a domain record for site '${this.name}'.`);
+            }
+            this.domain_id = domain.id;
+        }
+        return this.domain_id;
     }
     async createCertificate() {
-        this.certificate_id = (await Forge.createCertificate(this.server_id, this.id, this.name)).id;
+        this.certificate_id = (await Forge.createCertificate(this.server_id, this.id, await this.domainId())).id;
     }
     async installCertificate(certificate, key) {
-        this.certificate_id = (await Forge.installCertificate(this.server_id, this.id, certificate, key)).id;
+        this.certificate_id = (await Forge.installCertificate(this.server_id, this.id, await this.domainId(), certificate, key)).id;
     }
     async cloneCertificate(certificate) {
-        this.certificate_id = (await Forge.cloneCertificate(this.server_id, this.id, certificate)).id;
+        this.certificate_id = (await Forge.cloneCertificate(this.server_id, this.id, await this.domainId(), certificate)).id;
     }
+    /**
+     * Certificates are requested with `enable: true`, so Forge activates them once
+     * installation finishes. This waits for that to happen, and only issues an
+     * explicit enable action if the certificate installed without becoming active.
+     */
     async ensureCertificateActivated() {
-        if (this.certificate_id) {
-            const cert_id = this.certificate_id;
-            let certificate = await Forge.getCertificate(this.server_id, this.id, cert_id);
-            await until(() => certificate.active, async () => {
-                if (!certificate.activation_status) {
-                    await Forge.activateCertificate(this.server_id, this.id, cert_id);
-                }
-                certificate = await Forge.getCertificate(this.server_id, this.id, cert_id);
-            });
+        if (!this.certificate_id) {
+            return;
         }
+        const cert_id = this.certificate_id;
+        const domain_id = await this.domainId();
+        let certificate = await Forge.getCertificate(this.server_id, this.id, domain_id, cert_id);
+        let requested = false;
+        await until(() => certificate.active, async () => {
+            if (certificate.status === 'installed' && !certificate.active && !requested) {
+                requested = true;
+                await Forge.activateCertificate(this.server_id, this.id, domain_id, cert_id);
+            }
+            certificate = await Forge.getCertificate(this.server_id, this.id, domain_id, cert_id);
+        });
     }
     async enableQuickDeploy() {
         await Forge.enableQuickDeploy(this.server_id, this.id);
     }
+    /**
+     * Triggers a deployment and waits for it to reach a terminal state. v2 returns a
+     * deployment ID, so unlike v1 this can tell success from failure and surfaces
+     * the deployment log when the deploy fails.
+     */
     async deploy() {
-        await Forge.deploy(this.server_id, this.id);
-        await until(() => this.deployment_status === null, async () => await this.refetch());
+        let deployment = await Forge.deploy(this.server_id, this.id);
+        await until(() => TERMINAL_DEPLOYMENT_STATUSES.includes(deployment.status), async () => (deployment = await Forge.getDeployment(this.server_id, this.id, deployment.id)));
+        if (FAILED_DEPLOYMENT_STATUSES.includes(deployment.status)) {
+            let log = null;
+            try {
+                log = await Forge.getDeploymentLog(this.server_id, this.id, deployment.id);
+            }
+            catch {
+                // The log is best-effort context; the deployment failure itself is what matters.
+            }
+            throw new Error(`Deployment failed with status '${deployment.status}'.${log ? `\n\nDeployment log:\n${log}` : ''}`);
+        }
+        return deployment;
     }
     async createWebhook(url) {
         await Forge.createWebhook(this.server_id, this.id, url);
     }
-    async setDeploymentFailureEmails(emails) {
-        await Forge.setDeploymentFailureEmails(this.server_id, this.id, emails);
-    }
-    // TODO figure out a way to safely+reliably figure the name out internally so it doesn't need to be passed in
-    // Environment file??
     async deleteDatabase(name) {
-        const database = (await Forge.listDatabases(this.server_id)).find((db) => db.name === name);
+        const database = (await Forge.listDatabases(this.server_id, name)).find((db) => db.name === name);
         if (database) {
             await Forge.deleteDatabase(this.server_id, database.id);
         }
@@ -39373,6 +39561,7 @@ class Site {
         this.repository_status = data.repository_status;
         this.quick_deploy = data.quick_deploy;
         this.deployment_status = data.deployment_status;
+        this.user = data.user;
     }
 }
 
@@ -39380,10 +39569,10 @@ class Site {
 
 
 
-async function createPreview({ branch, repository, servers, beforeDeploy = '', afterDeploy = '', environment = {}, certificate, name, webhooks, worker, failureEmails, aliases, isolated, username, php, }) {
+async function createPreview({ branch, repository, servers, beforeDeploy = '', afterDeploy = '', environment = {}, certificate, name, webhooks, worker, aliases, isolated, username, php, }) {
     core.info(`Creating preview site for branch: ${branch}.`);
     const siteName = `${name ?? normalizeDomainName(branch)}.${servers[0].domain}`;
-    let site = tap((await Forge.listSites(servers[0].id)).find((site) => site.name === siteName), (site) => (site ? new Site(site) : undefined));
+    let site = tap((await Forge.listSites(servers[0].id, siteName)).find((site) => site.name === siteName), (site) => (site ? new Site(site) : undefined));
     if (site) {
         core.info(`Site exists: ${site.name}`);
         return;
@@ -39399,15 +39588,38 @@ async function createPreview({ branch, repository, servers, beforeDeploy = '', a
     if (php) {
         php = `php${php.replace('.', '')}`;
     }
+    const databaseName = normalizeDatabaseName(branch);
+    const sqlite = environment.DB_CONNECTION === 'sqlite';
+    // Forge API v2 takes a `database_id` when creating a site rather than a database
+    // name, so the database has to exist first.
+    let databaseId = undefined;
+    if (!sqlite) {
+        const existing = (await Forge.listDatabases(servers[0].id, databaseName)).find((db) => db.name === databaseName);
+        if (existing) {
+            core.info(`Database exists: ${databaseName}.`);
+            databaseId = existing.id;
+        }
+        else {
+            core.info(`Creating database: ${databaseName}.`);
+            databaseId = (await Forge.createDatabase(servers[0].id, databaseName)).id;
+        }
+    }
+    // Unlike v1, the repository is attached during site creation: v2 has no endpoint
+    // to install a repository onto an existing site.
     core.info(`Creating site: ${siteName}.`);
+    core.info(`Installing repository: ${repository}.`);
     site = await Site.create(servers[0].id, {
         name: siteName,
-        database: environment.DB_CONNECTION === 'sqlite' ? '' : normalizeDatabaseName(branch),
+        database: databaseId,
         aliases,
         isolated,
         username,
         php,
+        repository,
+        branch,
     });
+    core.info('Waiting for repository to finish installing.');
+    await site.waitForRepository();
     if (certificate !== false) {
         if (certificate?.type === 'existing') {
             core.info('Installing existing SSL certificate.');
@@ -39422,9 +39634,7 @@ async function createPreview({ branch, repository, servers, beforeDeploy = '', a
             await site.createCertificate();
         }
     }
-    core.info(`Installing repository: ${repository}.`);
-    await site.installRepository(repository, branch);
-    const sqliteEnvironment = environment.DB_CONNECTION === 'sqlite'
+    const sqliteEnvironment = sqlite
         ? {
             DB_HOST: undefined,
             DB_PORT: undefined,
@@ -39435,7 +39645,7 @@ async function createPreview({ branch, repository, servers, beforeDeploy = '', a
         : {};
     core.info('Updating `.env` file.');
     await site.setEnvironmentVariables({
-        DB_DATABASE: normalizeDatabaseName(branch),
+        DB_DATABASE: databaseName,
         ...sqliteEnvironment,
         ...environment,
     });
@@ -39457,13 +39667,6 @@ async function createPreview({ branch, repository, servers, beforeDeploy = '', a
         core.info('Installing worker.');
         await site.installWorker(worker.connection, worker.queue);
     }
-    if (failureEmails?.length) {
-        core.info('Setting up deployment failure notifications.');
-        if (failureEmails.length > 3) {
-            core.warning(`Only 3 emails can be notified of deployment failures, found ${failureEmails.length}. Only the first 3 will be used.`);
-        }
-        await site.setDeploymentFailureEmails(failureEmails.slice(0, 3));
-    }
     core.info('Deploying site.');
     await site.deploy();
     if (certificate !== false) {
@@ -39475,7 +39678,7 @@ async function createPreview({ branch, repository, servers, beforeDeploy = '', a
 async function destroyPreview({ branch, servers, environment = {}, name, }) {
     core.info(`Removing preview site: ${branch}.`);
     const siteName = `${name ?? normalizeDomainName(branch)}.${servers[0].domain}`;
-    const site = tap((await Forge.listSites(servers[0].id)).find((site) => site.name === `${siteName}`), (site) => (site ? new Site(site) : undefined));
+    const site = tap((await Forge.listSites(servers[0].id, siteName)).find((site) => site.name === `${siteName}`), (site) => (site ? new Site(site) : undefined));
     if (!site) {
         core.warning(`Site not found: ${siteName}.`);
         return;
@@ -39517,6 +39720,7 @@ async function run() {
         });
         const forgeToken = core.getInput('forge-token', { required: true });
         const githubToken = core.getInput('github-token', { required: true });
+        const organization = core.getInput('organization', { required: false });
         const beforeDeploy = core.getInput('before-deploy', { required: false });
         const afterDeploy = core.getInput('after-deploy', { required: false });
         const environment = core.getMultilineInput('environment', { required: false }).reduce((all, line) => {
@@ -39532,7 +39736,6 @@ async function run() {
         const cloneCertificate = core.getInput('clone-certificate', { required: false });
         const noCertificate = core.getBooleanInput('no-certificate', { required: false });
         const webhooks = core.getMultilineInput('deployment-webhooks', { required: false });
-        const failureEmails = core.getMultilineInput('deployment-failure-emails', { required: false });
         const addWorker = core.getBooleanInput('add-worker', { required: false });
         const workerConnection = core.getInput('worker-connection', { required: false });
         const workerQueue = core.getInput('worker-queue', { required: false });
@@ -39585,6 +39788,9 @@ async function run() {
         const pr = github.context.payload;
         Forge.token(forgeToken);
         Forge.debug(core.isDebug() ? 2 : 0);
+        if (organization) {
+            Forge.organization(organization);
+        }
         if (pr.action === 'opened' || pr.action === 'reopened') {
             const preview = await createPreview({
                 branch: pr.pull_request.head.ref,
@@ -39596,7 +39802,6 @@ async function run() {
                 certificate,
                 webhooks,
                 worker,
-                failureEmails,
                 aliases,
                 isolated,
                 username,

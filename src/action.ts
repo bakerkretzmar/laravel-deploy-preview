@@ -13,7 +13,6 @@ export async function createPreview({
   name,
   webhooks,
   worker,
-  failureEmails,
   aliases,
   isolated,
   username,
@@ -28,8 +27,7 @@ export async function createPreview({
   certificate?: { type: 'clone'; certificate: number } | { type: 'existing'; certificate: string; key: string } | false;
   name?: string;
   webhooks: string[];
-  worker: | { connection: string; queue: string } | false | undefined;
-  failureEmails?: string[];
+  worker: { connection: string; queue: string } | false | undefined;
   aliases: string[];
   isolated: boolean;
   username?: string;
@@ -40,7 +38,7 @@ export async function createPreview({
   const siteName = `${name ?? normalizeDomainName(branch)}.${servers[0].domain}`;
 
   let site = tap(
-    (await Forge.listSites(servers[0].id)).find((site) => site.name === siteName),
+    (await Forge.listSites(servers[0].id, siteName)).find((site) => site.name === siteName),
     (site) => (site ? new Site(site) : undefined),
   );
 
@@ -65,15 +63,42 @@ export async function createPreview({
     php = `php${php.replace('.', '')}`;
   }
 
+  const databaseName = normalizeDatabaseName(branch);
+  const sqlite = environment.DB_CONNECTION === 'sqlite';
+
+  // Forge API v2 takes a `database_id` when creating a site rather than a database
+  // name, so the database has to exist first.
+  let databaseId: number | undefined = undefined;
+
+  if (!sqlite) {
+    const existing = (await Forge.listDatabases(servers[0].id, databaseName)).find((db) => db.name === databaseName);
+
+    if (existing) {
+      core.info(`Database exists: ${databaseName}.`);
+      databaseId = existing.id;
+    } else {
+      core.info(`Creating database: ${databaseName}.`);
+      databaseId = (await Forge.createDatabase(servers[0].id, databaseName)).id;
+    }
+  }
+
+  // Unlike v1, the repository is attached during site creation: v2 has no endpoint
+  // to install a repository onto an existing site.
   core.info(`Creating site: ${siteName}.`);
+  core.info(`Installing repository: ${repository}.`);
   site = await Site.create(servers[0].id, {
     name: siteName,
-    database: environment.DB_CONNECTION === 'sqlite' ? '' : normalizeDatabaseName(branch),
+    database: databaseId,
     aliases,
     isolated,
     username,
     php,
+    repository,
+    branch,
   });
+
+  core.info('Waiting for repository to finish installing.');
+  await site.waitForRepository();
 
   if (certificate !== false) {
     if (certificate?.type === 'existing') {
@@ -88,23 +113,19 @@ export async function createPreview({
     }
   }
 
-  core.info(`Installing repository: ${repository}.`);
-  await site.installRepository(repository, branch);
-
-  const sqliteEnvironment =
-    environment.DB_CONNECTION === 'sqlite'
-      ? {
-          DB_HOST: undefined,
-          DB_PORT: undefined,
-          DB_DATABASE: undefined,
-          DB_USERNAME: undefined,
-          DB_PASSWORD: undefined,
-        }
-      : {};
+  const sqliteEnvironment = sqlite
+    ? {
+        DB_HOST: undefined,
+        DB_PORT: undefined,
+        DB_DATABASE: undefined,
+        DB_USERNAME: undefined,
+        DB_PASSWORD: undefined,
+      }
+    : {};
 
   core.info('Updating `.env` file.');
   await site.setEnvironmentVariables({
-    DB_DATABASE: normalizeDatabaseName(branch),
+    DB_DATABASE: databaseName,
     ...sqliteEnvironment,
     ...environment,
   });
@@ -127,20 +148,10 @@ export async function createPreview({
 
   core.info('Setting up webhooks.');
   await Promise.all(webhooks.map((url) => site.createWebhook(url)));
-  
+
   if (worker) {
     core.info('Installing worker.');
     await site.installWorker(worker.connection, worker.queue);
-  }
-
-  if (failureEmails?.length) {
-    core.info('Setting up deployment failure notifications.');
-    if (failureEmails.length > 3) {
-      core.warning(
-        `Only 3 emails can be notified of deployment failures, found ${failureEmails.length}. Only the first 3 will be used.`,
-      );
-    }
-    await site.setDeploymentFailureEmails(failureEmails.slice(0, 3));
   }
 
   core.info('Deploying site.');
@@ -170,7 +181,7 @@ export async function destroyPreview({
   const siteName = `${name ?? normalizeDomainName(branch)}.${servers[0].domain}`;
 
   const site = tap(
-    (await Forge.listSites(servers[0].id)).find((site) => site.name === `${siteName}`),
+    (await Forge.listSites(servers[0].id, siteName)).find((site) => site.name === `${siteName}`),
     (site) => (site ? new Site(site) : undefined),
   );
 
